@@ -23,11 +23,11 @@ echo "$rootdir"
 # Read metadata_dir from YAML configuration file
 metadata_dir=$(cat ${rootdir}/project_parameters.Config.yaml | grep 'metadata_dir:' | awk '{print $2}')
 metadata_dir=${metadata_dir//\"/}  # Removes all double quotes
-echo "Metadata directory: $metadata_dir"  # Output
+echo "Metadata directory: $metadata_dir"  # Output the directory path
 
 metadata_file=$(cat ${rootdir}/project_parameters.Config.yaml | grep 'metadata_file:' | awk '{print $2}')
 metadata_file=${metadata_file//\"/}  # Removes all double quotes
-echo "Metadata file: $metadata_file"  # Output
+echo "Metadata file: $metadata_file" # Output the file name
 
 # Define the path to the metadata file (adjust to your actual file)
 metadata_file="$metadata_dir/$metadata_file"
@@ -38,17 +38,11 @@ if [ ! -f "$metadata_file" ]; then
   exit 1
 fi
 
+########################################################################
+# Helpers 
 run_one_fastqc() {
-  local file="$1" sample="$2" rep="$3"
-  local original_base unique_name temp_fastq
-
-  original_base=$(basename "$file" .fastq.gz)
-  unique_name="${sample}_rep${rep}_${original_base}"
-  temp_fastq="${unique_name}.fastq.gz"
-
-  ln -sf "$file" "$temp_fastq"
-  fastqc -o results/01-fastqc-reports "$temp_fastq" --threads "$FASTQC_THREADS"
-  rm -f "$temp_fastq"
+  local file="$1"
+  fastqc -o results/01-fastqc-reports "$file" --threads "$FASTQC_THREADS"
 }
 
 wait_for_slot() {
@@ -60,61 +54,88 @@ wait_for_slot() {
 }
 
 queue_fastqc_for_glob() {
-  local clean_path="$1" sample="$2" rep="$3" glob_pattern="$4"
+  local clean_path="$1" glob_pattern="$2"
 
   for file in "$clean_path"/$glob_pattern; do
     [[ -e "$file" ]] || continue
     echo "  Queuing FastQC on: $file"
     wait_for_slot
-    run_one_fastqc "$file" "$sample" "$rep" &
+    run_one_fastqc "$file" &
   done
 }
 
-################################################################################################################
-# Extract sample names and fastq paths; run FastQC in parallel across files
-sample_column="ID"
-fastq_column="FASTQ"
+########################################################################################################
+# Define the column name for FASTQ - this is by default as defined in the `project_metadata.tsv` file
+fastq_column_name="FASTQ"
 
-sample_col_num=$(head -n 1 "$metadata_file" | tr '\t' '\n' | grep -n "^$sample_column$" | cut -d: -f1)
-fastq_col_num=$(head -n 1 "$metadata_file" | tr '\t' '\n' | grep -n "^$fastq_column$" | cut -d: -f1)
+# Extract the column number of FASTQ from the header (first line)
+column_number=$(head -n 1 "$metadata_file" | tr '\t' '\n' | grep -n "^$fastq_column_name$" | cut -d: -f1)
 
-echo "Sample column: $sample_col_num, FASTQ column: $fastq_col_num"
+# Check if the FASTQ column exists
+if [ -z "$column_number" ]; then
+  echo "Error: Column '$fastq_column_name' not found in the metadata file."
+  exit 1
+fi
+
+########################################################################################################
+# Declare an array to store the FASTQ values (unique paths; legacy deduplication)
+declare -a fastqc_dir
+
+# Use awk to extract the FASTQ column values (skip the header).
+# Comma-separated replicate paths in one row are split and deduplicated like unique dirs.
+while IFS= read -r fastq_value; do
+  IFS=',' read -ra paths <<< "$fastq_value"
+  for raw_path in "${paths[@]}"; do
+    clean_path=$(echo "$raw_path" | tr -d '\r' | sed 's/^["'\'']//; s/["'\'']$//')
+    [[ -n "$clean_path" ]] || continue
+    if [[ ! "${fastqc_dir[@]}" =~ "$clean_path" ]]; then
+      fastqc_dir+=("$clean_path")
+    fi
+  done
+done < <(awk -F'\t' -v col="$column_number" 'NR > 1 {print $col}' "$metadata_file")
+
+# Check if the array has values
+if [ "${#fastqc_dir[@]}" -gt 0 ]; then
+  echo "fastqc_dir is an array with ${#fastqc_dir[@]} elements."
+else
+  echo "fastqc_dir is empty or failed to extract values."
+fi
+
+# Optionally print the FASTQ values for verification
+echo "FASTQ values extracted:"
+for dir in "${fastqc_dir[@]}"; do
+  echo "$dir"
+done
+
 echo "FastQC parallelism: ${MAX_PARALLEL} jobs, ${FASTQC_THREADS} threads each"
 echo "Read layout: R1 + R3 (RUN_R2_FASTQC=${RUN_R2_FASTQC})"
 
+########################################################################
+# Create results dir
+mkdir -p results
 mkdir -p results/01-fastqc-reports
 
-# Process substitution keeps the loop in the main shell (background jobs + wait work correctly)
-while IFS=$'\t' read -r -a fields; do
-  sample="${fields[$((sample_col_num - 1))]}"
-  fastq_field="${fields[$((fastq_col_num - 1))]}"
+################################################################################################################
+###### STEP 1 ###### ###### ###### ###### ###### ###### ###### ###### ###### ###### ###### ###### ###### ######
+################################################################################################################
+# Run FastQC per unique FASTQ directory (same logic as legacy script; parallel across files)
 
-  # Split on commas to handle technical replicates
-  IFS=',' read -ra paths <<< "$fastq_field"
-
-  rep=1
-  for raw_path in "${paths[@]}"; do
-    clean_path=$(echo "$raw_path" | tr -d '\r' | sed 's/^["'\'']//; s/["'\'']$//')
-
-    echo "Processing sample: $sample, replicate: $rep"
-
-    queue_fastqc_for_glob "$clean_path" "$sample" "$rep" '*R1*.fastq.gz'
-    if [[ "$RUN_R2_FASTQC" == "1" ]]; then
-      queue_fastqc_for_glob "$clean_path" "$sample" "$rep" '*R2*.fastq.gz'
-    fi
-    queue_fastqc_for_glob "$clean_path" "$sample" "$rep" '*R3*.fastq.gz'
-
-    ((rep++))
-  done
-done < <(tail -n +2 "$metadata_file" | sort -t$'\t' -k"$sample_col_num")
+# Loop through the array and echo each element
+for dir in $(echo "${fastqc_dir[@]}" | tr ' ' '\n' | sort); do
+  echo "Processing directory: ${dir}"
+  queue_fastqc_for_glob "$dir" '*R1*.fastq.gz'
+  if [[ "$RUN_R2_FASTQC" == "1" ]]; then
+    queue_fastqc_for_glob "$dir" '*R2*.fastq.gz'
+  fi
+  queue_fastqc_for_glob "$dir" '*R3*.fastq.gz'
+done
 
 wait
 
 ################################################################################################################
 ###### STEP 2 ###### ###### ###### ###### ###### ###### ###### ###### ###### ###### ###### ###### ###### ######
 ################################################################################################################
-# Run multiqc for all samples in the `results` dir
-# to summarize results
+# Run multiqc for all samples in the `results` dir to summarize results
 
 cd results/01-fastqc-reports
 
@@ -127,10 +148,10 @@ echo "Checking for previous MultiQC outputs..."
 echo "Running MultiQC..."
 multiqc .
 
-# rename folder
+# Rename folder
 mv multiqc_data 02-multiqc-reports
 
-# move the files related to multiqc in the main `results` dir
+# Move the files related to multiqc in the main `results` dir
 mv 02-multiqc-reports ../
 mv multiqc_report.html ../
 

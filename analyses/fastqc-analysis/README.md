@@ -13,7 +13,7 @@ Parallel FastQC uses `MAX_PARALLEL` jobs with `FASTQC_THREADS` threads each (def
 
 By default, FastQC runs on **R1** and **R3** FASTQ files. Some datasets store Read 2 sequences in **R2** instead of **R3**. To also QC R2, set `RUN_R2_FASTQC=1` when running the script (for example: `RUN_R2_FASTQC=1 bash run-fastqc-analysis.sh`). Per the Cell Ranger ATAC‑seq documentation, storing Read 2 data in the R2 FASTQ files is a valid alternate input format. See the [official 10x Genomics documentation](https://www.10xgenomics.com/support/software/cell-ranger-atac/2.1/analysis/inputs/specifying-input-fastq-files) for details.
 
-If a sample has multiple technical replicates, list all associated FASTQ directory paths in the same row of the metadata file, separated by commas (same convention as sc-rna-seq-snap).
+If a sample has multiple technical replicates, list all associated FASTQ directory paths in the same row of the metadata file, separated by commas (same convention as sc-rna-seq-snap). Unique FASTQ paths are taken from the `FASTQ` column (duplicates across samples are run once), as in the legacy script.
 
 ### Run module on an interactive session on HPC within the container
 
